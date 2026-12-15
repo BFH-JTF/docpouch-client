@@ -1867,6 +1867,7 @@ export interface I_DocumentUpdate extends I_DocumentQuery {
 export interface I_DocumentQuery {
     _id?: string;
     owner?: string;
+    description?: string;
     title?: string;
     type?: number;
     subType?: number;

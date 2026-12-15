@@ -869,6 +869,7 @@ Extends `I_OidcConfig` with:
 {
     _id?: string;
     owner?: string;
+    description?: string;
     title?: string;
     type?: number;
     subType?: number;
