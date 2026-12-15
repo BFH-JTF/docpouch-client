@@ -57,7 +57,7 @@ export default class docPouchClient {
     private oidcTokenExpiry: number = 0;
     private codeVerifier: string | null = null;
     private oidcState: string | null = null;
-    private authMethod: 'jwt' | 'oidc' | 'none' = 'none';
+    private authMethod: 'jwt' | 'oidc' | 'apiKey' | 'none' = 'none';
     /**
      * Where the OIDC session copy is persisted ('memory' keeps tokens
      * in this instance only and never touches localStorage/sessionStorage).
@@ -458,6 +458,60 @@ export default class docPouchClient {
     }
 
     /**
+     * Sets or clears a docPouch API key used as the Bearer credential.
+     *
+     * This is the first-class authentication method for headless tools
+     * and server-to-server callers: keys look like
+     * `docpouch_key_<72 hex chars>` and are minted per user
+     * (`POST /api-keys/create`). Unlike {@link setToken}, the active
+     * auth method is reported as 'apiKey' instead of being mislabeled
+     * as 'jwt'. In the browser the key is persisted under the
+     * `apiKey` localStorage key so {@link initAuth} can restore it.
+     *
+     * @param {string | null} key - API key to use, or null to clear it.
+     */
+    setApiKey(key: string | null): void {
+        this.authMethod = key ? 'apiKey' : 'none';
+        const keyChanged = this.authToken !== key;
+        this.authToken = key;
+
+        if (typeof window !== 'undefined' && window.localStorage) {
+            if (key) {
+                localStorage.setItem('apiKey', key);
+                this.persistAuthMethod('apiKey');
+            } else {
+                localStorage.removeItem('apiKey');
+                if (localStorage.getItem('authMethod') === 'apiKey') {
+                    localStorage.removeItem('authMethod');
+                }
+            }
+        }
+
+        if (!key) this.clearOidcTokens();
+
+        if (!keyChanged) {
+            return;
+        }
+
+        // If we have a new key and realtime sync is enabled
+        if (key && this.realTimeSync) {
+            // Ensure any existing connection is closed first
+            if (this.socket.connected) {
+                this.socket.disconnect();
+            }
+
+            // Wait a moment for the disconnect to complete
+            setTimeout(() => {
+                this.initWebSocket();
+            }, 300);
+        }
+        // If the key was cleared or realtime sync is disabled
+        else if (this.socket.connected) {
+            this.socket.disconnect();
+        }
+    }
+
+    /**
      * Returns the package version of this client.
      *
      * @returns {string} The semantic version string.
@@ -696,9 +750,9 @@ export default class docPouchClient {
     /**
      * Returns the current authentication method.
      *
-     * @returns {'jwt' | 'oidc' | 'none'} The active auth method.
+     * @returns {'jwt' | 'oidc' | 'apiKey' | 'none'} The active auth method.
      */
-    getAuthMethod(): 'jwt' | 'oidc' | 'none' {
+    getAuthMethod(): 'jwt' | 'oidc' | 'apiKey' | 'none' {
         return this.authMethod;
     }
 
@@ -708,11 +762,14 @@ export default class docPouchClient {
      * @returns {boolean} True if authenticated.
      */
     isAuthenticated(): boolean {
-        return this.authMethod !== 'none' && (
-            this.authMethod === 'jwt'
-                ? !!this.authToken
-                : (this.oidcAccessToken !== null && Date.now() < this.oidcTokenExpiry)
-        );
+        if (this.authMethod === 'none') {
+            return false;
+        }
+        if (this.authMethod === 'oidc') {
+            return this.oidcAccessToken !== null && Date.now() < this.oidcTokenExpiry;
+        }
+        // Both JWT tokens and API keys live in authToken.
+        return !!this.authToken;
     }
 
     /**
@@ -756,11 +813,14 @@ export default class docPouchClient {
             return;
         }
 
-        // For JWT or no auth, just clear local state
+        // For JWT, API key or no auth, just clear local state
         const wasJwt = this.authMethod === 'jwt';
         this.authToken = null;
         this.clearOidcTokens();
         this.authMethod = 'none';
+        if (typeof window !== 'undefined' && window.localStorage) {
+            localStorage.removeItem('apiKey');
+        }
         if (this.socket.connected) this.socket.disconnect();
         if (typeof window !== 'undefined' && window.location &&
             (window.location.search.includes('code=') || window.location.search.includes('state='))) {
@@ -1432,16 +1492,17 @@ export default class docPouchClient {
     }
 
     /**
-     * Attempts to restore an existing authentication session (JWT or
-     * OIDC) from browser storage. This is the recommended entry point
-     * on page load:
+     * Attempts to restore an existing authentication session (API key,
+     * JWT or OIDC) from browser storage. This is the recommended entry
+     * point on page load:
      *
      * 1. If an OIDC logout redirect was just completed, clears local
      *    state and returns `{method: 'none'}`.
      * 2. If the URL contains `code` and `state` params, exchanges them
      *    for OIDC tokens via {@link handleOidcCallback}.
      * 3. If a persisted OIDC session exists, restores it.
-     * 4. Falls back to a JWT token in localStorage.
+     * 4. Restores a persisted API key set via {@link setApiKey}.
+     * 5. Falls back to a JWT token in localStorage.
      *
      * @returns {Promise<I_AuthState>} The authentication state after
      *   attempting restoration.
@@ -1488,7 +1549,18 @@ export default class docPouchClient {
             }
         }
 
-        // 4. Fallback to JWT token
+        // 4. Restore a persisted API key
+        if (typeof window !== 'undefined' && window.localStorage) {
+            const storedApiKey = localStorage.getItem('apiKey');
+            if (storedApiKey) {
+                this.authToken = storedApiKey;
+                this.authMethod = 'apiKey';
+                this.persistAuthMethod('apiKey');
+                return {method: 'apiKey', token: storedApiKey, isAdmin: false, userName: ''};
+            }
+        }
+
+        // 5. Fallback to JWT token
         if (typeof window !== 'undefined' && window.localStorage) {
             const storedToken = localStorage.getItem('authToken');
             if (storedToken) {
@@ -1524,9 +1596,9 @@ export default class docPouchClient {
      * Persists the current authentication method to localStorage so it
      * can be restored after a page reload.
      *
-     * @param {'jwt' | 'oidc'} method - The auth method to persist.
+     * @param {'jwt' | 'oidc' | 'apiKey'} method - The auth method to persist.
      */
-    persistAuthMethod(method: 'jwt' | 'oidc'): void {
+    persistAuthMethod(method: 'jwt' | 'oidc' | 'apiKey'): void {
         if (typeof window !== 'undefined' && window.localStorage) {
             localStorage.setItem('authMethod', method);
         }
@@ -1544,6 +1616,7 @@ export default class docPouchClient {
         if (typeof window !== 'undefined' && window.localStorage) {
             localStorage.removeItem('authToken');
             localStorage.removeItem('authMethod');
+            localStorage.removeItem('apiKey');
             localStorage.removeItem('docpouch_oidc_session');
             localStorage.removeItem('docpouch_oidc_client_id');
             localStorage.removeItem('docpouch_registration_token');
@@ -1737,7 +1810,7 @@ export interface I_OidcClientResponse {
 }
 
 export interface I_AuthState {
-    method: 'jwt' | 'oidc' | 'none';
+    method: 'jwt' | 'oidc' | 'apiKey' | 'none';
     token: string | null;
     isAdmin: boolean;
     userName: string;

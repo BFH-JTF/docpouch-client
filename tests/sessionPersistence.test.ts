@@ -1,6 +1,6 @@
 import { jest, describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from '@jest/globals';
 import docPouchClient from '../src/index.js';
-import { createMockServer, type MockServer } from './mock-server.js';
+import { createMockServer, API_KEY_PATTERN, TEST_API_KEY, type MockServer } from './mock-server.js';
 
 jest.setTimeout(15000);
 
@@ -227,5 +227,65 @@ describe('invalid persistence mode', () => {
     expect(() => client.setSessionPersistence('cookie' as any))
       .toThrow(/Invalid session persistence mode/);
     expect(client.getSessionPersistence()).toBe('local');
+  });
+});
+
+// ─── API key authentication ─────────────────────────────────────
+
+describe('API key authentication', () => {
+  it('sends the API key as a Bearer token and is accepted by the server', async () => {
+    expect(TEST_API_KEY).toMatch(API_KEY_PATTERN);
+
+    const client = new docPouchClient(mockServer.url);
+    client.setApiKey(TEST_API_KEY);
+
+    expect(client.getAuthMethod()).toBe('apiKey');
+    expect(client.getToken()).toBe(TEST_API_KEY);
+    expect(client.isAuthenticated()).toBe(true);
+
+    const users = await client.listUsers();
+    expect(Array.isArray(users)).toBe(true);
+
+    const rec = mockServer.requests[mockServer.requests.length - 1];
+    expect(rec.authorization).toBe(`Bearer ${TEST_API_KEY}`);
+  });
+
+  it('persists the key and initAuth restores it', async () => {
+    const first = new docPouchClient(mockServer.url);
+    first.setApiKey(TEST_API_KEY);
+
+    expect(localStorageStub.getItem('apiKey')).toBe(TEST_API_KEY);
+    expect(localStorageStub.getItem('authMethod')).toBe('apiKey');
+
+    const second = new docPouchClient(mockServer.url);
+    const state = await second.initAuth();
+
+    expect(state.method).toBe('apiKey');
+    expect(state.token).toBe(TEST_API_KEY);
+    expect(second.getAuthMethod()).toBe('apiKey');
+    expect(second.isAuthenticated()).toBe(true);
+  });
+
+  it('setApiKey(null) clears the key and the persisted copy', () => {
+    const client = new docPouchClient(mockServer.url);
+    client.setApiKey(TEST_API_KEY);
+    client.setApiKey(null);
+
+    expect(client.getAuthMethod()).toBe('none');
+    expect(client.getToken()).toBeNull();
+    expect(client.isAuthenticated()).toBe(false);
+    expect(localStorageStub.getItem('apiKey')).toBeNull();
+    expect(localStorageStub.getItem('authMethod')).toBeNull();
+  });
+
+  it('logout() clears an API key session and its persisted copy', () => {
+    const client = new docPouchClient(mockServer.url);
+    client.setApiKey(TEST_API_KEY);
+
+    return client.logout().then(() => {
+      expect(client.getAuthMethod()).toBe('none');
+      expect(client.isAuthenticated()).toBe(false);
+      expect(localStorageStub.getItem('apiKey')).toBeNull();
+    });
   });
 });

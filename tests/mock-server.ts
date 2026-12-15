@@ -5,6 +5,15 @@ import type { AddressInfo } from 'net';
 import crypto from 'crypto';
 import type { I_AssignableRole, I_ProtectionRole } from '../src/index.js';
 
+/**
+ * Bearer token shape of docPouch API keys (`docpouch_key_` + 72 hex
+ * characters). Exported so the tests exercise the same format.
+ */
+export const API_KEY_PATTERN = /^docpouch_key_[a-f0-9]{72}$/;
+
+/** A concrete API key accepted by the mock server. */
+export const TEST_API_KEY = 'docpouch_key_' + 'a'.repeat(72);
+
 export interface RecordedRequest {
   method: string;
   url: string;
@@ -186,7 +195,11 @@ export function createMockServer(): Promise<MockServer> {
       return res.status(401).json({ error: 'No token provided' });
     }
     const token = authHeader.slice(7);
-    const session = sessions.get(token);
+    // API keys look like `docpouch_key_<72 hex>` and authenticate their
+    // owner's session just like a Bearer token would.
+    const session = API_KEY_PATTERN.test(token)
+      ? {userId: 'api-key-user', isAdmin: false, role: 'member' as I_AssignableRole, userName: 'testuser'}
+      : sessions.get(token);
     if (!session) {
       return res.status(401).json({ error: 'Invalid token' });
     }

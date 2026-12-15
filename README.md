@@ -10,6 +10,7 @@ Supports JWT and OIDC (OpenID Connect) authentication.
 - [Usage](#usage)
     - [Initializing the Client](#initializing-the-client)
     - [JWT Authentication](#jwt-authentication)
+    - [API Key Authentication](#api-key-authentication)
     - [OIDC Authentication](#oidc-authentication)
     - [OIDC Dynamic Client Registration](#oidc-dynamic-client-registration)
   - [Session Management & Auth State](#session-management--auth-state)
@@ -29,8 +30,8 @@ Supports JWT and OIDC (OpenID Connect) authentication.
 ## Description
 
 docpouch-client provides a simple and intuitive interface to access the docPouch API, allowing you to manage users,
-documents, and data structures. It supports real-time synchronization via WebSockets and two authentication
-methods: traditional JWT (username/password) and OpenID Connect (OIDC).
+documents, and data structures. It supports real-time synchronization via WebSockets and three authentication
+methods: traditional JWT (username/password), OpenID Connect (OIDC) and API keys (headless/server-to-server).
 
 ## Installation
 
@@ -77,9 +78,33 @@ client.setToken('your-auth-token');
 
 // Check authentication state
 console.log(client.isAuthenticated());   // boolean
-console.log(client.getAuthMethod());     // 'jwt' | 'oidc' | 'none'
+console.log(client.getAuthMethod());     // 'jwt' | 'oidc' | 'apiKey' | 'none'
 console.log(client.getToken());          // string | null
 ```
+
+### API Key Authentication
+
+API keys are the authentication method for headless tools and server-to-server callers. Keys are minted per user on
+the server (`POST /api-keys/create`, or via the admin UI) and look like `docpouch_key_<72 hex characters>`. The
+server accepts them in the same `Authorization: Bearer` header as JWT and OIDC tokens.
+
+```typescript
+// Use an API key (e.g. in a Node job or CI pipeline, no browser login needed)
+client.setApiKey('docpouch_key_a1b2c3...');
+
+console.log(client.getAuthMethod());     // 'apiKey'
+console.log(client.isAuthenticated());   // true
+
+// All API and WebSocket calls now send `Authorization: Bearer docpouch_key_...`
+const documents = await client.fetchDocuments({ type: 0, subType: 0 });
+
+// Clear the key again
+client.setApiKey(null);
+```
+
+In browser environments the key is persisted under the `apiKey` localStorage key, so `initAuth()` restores it across
+page reloads. Prefer scoped user accounts with short-lived keys for automation; see the server docs for key
+management (`/api-keys/create`, `/api-keys/list`, `DELETE /api-keys/:keyId`).
 
 ### OIDC Authentication
 
@@ -463,8 +488,9 @@ via `PATCH /users/update/:id` require super-admin).
 
 - `login(credentials: I_UserLogin): Promise<I_LoginResponse | null>` — JWT login
 - `setToken(token: string | null): void` — Set or clear the JWT token
-- `getToken(): string | null` — Returns the active token (JWT or OIDC)
-- `getAuthMethod(): 'jwt' | 'oidc' | 'none'` — Returns current auth method
+- `setApiKey(key: string | null): void` — Set or clear the API key (`docpouch_key_...`, see [API Key Authentication](#api-key-authentication))
+- `getToken(): string | null` — Returns the active token (JWT, API key or OIDC)
+- `getAuthMethod(): 'jwt' | 'oidc' | 'apiKey' | 'none'` — Returns current auth method
 - `isAuthenticated(): boolean` — Checks if the client is authenticated
 - `logout(options?: LogoutOptions): Promise<void>` — Clears all tokens and disconnects WebSocket; for OIDC, redirects to
   the end-session endpoint
@@ -490,7 +516,7 @@ Auto-registers or updates an OIDC client
 
 **Session Management**
 
-- `initAuth(): Promise<I_AuthState>` — Restores authentication state (JWT/OIDC) on page load; recommended entry point
+- `initAuth(): Promise<I_AuthState>` — Restores authentication state (API key/JWT/OIDC) on page load; recommended entry point
 - `clearAuth(): void` — Clears all local auth state without OIDC redirect
 - `restoreOidcSession(): boolean` — Restores the OIDC session from the storage selected by `persistSession`
 - `setSessionPersistence(mode: I_SessionPersistence): void` — Where the OIDC session is persisted (`'memory' | 'session' | 'local'`); migrates the active copy when switched mid-session
@@ -744,7 +770,7 @@ Extends `I_OidcConfig` with:
 
 ```typescript
 {
-    method: 'jwt' | 'oidc' | 'none';
+    method: 'jwt' | 'oidc' | 'apiKey' | 'none';
     token: string | null;
     isAdmin: boolean;
     userName: string;
