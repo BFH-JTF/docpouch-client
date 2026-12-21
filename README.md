@@ -21,6 +21,7 @@ Supports JWT and OIDC (OpenID Connect) authentication.
     - [Document Management](#document-management)
     - [Data Structure Management](#data-structure-management)
     - [Structure Access Control](#structure-access-control)
+    - [Passkeys](#passkeys)
     - [Real-Time Synchronization](#real-time-synchronization)
 - [Error Handling](#error-handling)
 - [API Reference](#api-reference)
@@ -423,6 +424,72 @@ a protected structure — as owner or via shared access — requires an effectiv
 role of at least the structure's `minRole`. See [Error Handling](#error-handling)
 for the related error codes.
 
+### Passkeys
+
+Passkeys (WebAuthn) are an additional sign-in form factor for the same
+account — passwords remain valid. The package is HTTP-only and isomorphic:
+the WebAuthn browser ceremonies themselves are run by the UI layer with
+[`@simplewebauthn/browser`](https://www.npmjs.com/package/@simplewebauthn/browser)
+(`startRegistration` / `startAuthentication`), whose outputs pass straight
+through the client's structural types (no runtime dependency added).
+
+Requires a doc-pouch server with passkey support (the `feature/passkeys`
+branch). On servers where passkey support is disabled every passkey endpoint
+answers `503`; servers older than that have no passkey routes and answer
+`404` (which `getPasskeyAuthenticationOptions` surfaces as `null`, so the UI
+naturally falls back to password sign-in).
+
+**Signing in with a passkey (JWT path):**
+
+```typescript
+import { startAuthentication } from '@simplewebauthn/browser';
+
+// Fetch ceremony options. `null` means the account has no passkeys
+// (or is unknown) — fall back to password sign-in.
+const options = await client.getPasskeyAuthenticationOptions();
+if (options === null) { /* fall back to password */ }
+
+// Run the browser ceremony ...
+const assertion = await startAuthentication({ optionsJSON: options });
+
+// ... verify it and exchange the short-lived login token for a JWT session.
+const verification = await client.verifyPasskey(assertion);
+await client.loginWithPasskeyToken(verification.loginToken);
+```
+
+When the options were fetched with a username
+(`getPasskeyAuthenticationOptions('alice')`), the same username must be
+passed to `verifyPasskey(assertion, 'alice')`. The one-call convenience
+`client.loginWithPasskey(assertion, username?)` combines verify + token
+exchange.
+
+**Enrolling a passkey (signed-in user):**
+
+```typescript
+import { startRegistration } from '@simplewebauthn/browser';
+
+const options = await client.getPasskeyRegistrationOptions();
+const attestation = await startRegistration({ optionsJSON: options });
+const passkey = await client.createPasskey('Work Laptop', attestation);
+
+// Manage enrolled passkeys (own passkeys only)
+const passkeys = await client.listPasskeys();
+await client.renamePasskey(passkeys[0]._id, 'Personal Laptop');
+await client.removePasskey(passkeys[0]._id);
+```
+
+`GET /users/whoami` additionally reports the enrolled passkey count as
+`passkeyCount` on the returned `I_UserEntry`. In the OIDC flow the
+`loginToken` is instead posted as `__passkey_login` to the interaction URL
+by the UI.
+
+> **Note:** the server binds WebAuthn challenges to an HttpOnly cookie.
+> In the browser, `fetch` sends same-origin cookies automatically, so the
+> flow above works out of the box. In Node, `fetch` has no cookie jar —
+> wrap `globalThis.fetch` with a cookie store if you want to script the
+> ceremony endpoints (the WebAuthn ceremonies themselves still require a
+> browser).
+
 ### Real-Time Synchronization
 
 ```typescript
@@ -458,6 +525,20 @@ Authentication failures (HTTP 401) automatically clear the stored JWT token.
 HTTP 403 (insufficient role, e.g. `ROLE_REQUIRED_FOR_STRUCTURE`) keeps the
 token, since it is still valid.
 
+The thrown `Error` also carries the numeric HTTP status as an `error.status`
+property, so callers can branch on documented status codes without parsing
+the message:
+
+```typescript
+try {
+    await client.listPasskeys();
+} catch (error) {
+    if (error instanceof Error && (error as any).status === 503) {
+        // Passkey support is disabled on this server (or missing entirely).
+    }
+}
+```
+
 ### Server error codes
 
 DocPouch returns structured error codes in the response body. The client
@@ -474,6 +555,13 @@ privileges are insufficient (`POST/DELETE /structures/anonymous/set|remove`
 require admin, `POST/DELETE /structures/protected/set|remove` and role changes
 via `PATCH /users/update/:id` require super-admin).
 
+Passkey endpoints use `401` for failed ceremonies or bad credentials, `400`
+for stale/redeemed challenges or malformed bodies, `404` for unknown or
+foreign passkeys, `409` for already-registered credentials and `503` when
+passkey support is disabled on the server (older servers answer `404`).
+`getPasskeyAuthenticationOptions` maps the documented `404 NO_PASSKEYS`
+answer to a `null` return; every other error is rethrown.
+
 ## API Reference
 
 ### Client Class
@@ -487,6 +575,7 @@ via `PATCH /users/update/:id` require super-admin).
 **Authentication & Session**
 
 - `login(credentials: I_UserLogin): Promise<I_LoginResponse | null>` — JWT login
+- `loginWithPasskeyToken(passkeyLoginToken: string): Promise<I_LoginResponse | null>` — Exchanges a passkey `loginToken` (from `verifyPasskey`) for a JWT session; behaves like `login`
 - `setToken(token: string | null): void` — Set or clear the JWT token
 - `setApiKey(key: string | null): void` — Set or clear the API key (`docpouch_key_...`, see [API Key Authentication](#api-key-authentication))
 - `getToken(): string | null` — Returns the active token (JWT, API key or OIDC)
@@ -571,6 +660,19 @@ Auto-registers or updates an OIDC client
 - `setProtectedStructure(type: number, subType: number, minRole: I_ProtectionRole): Promise<I_ProtectedStructureEntry>` — Creates/updates a protection rule (super-admin, idempotent)
 - `removeProtectedStructure(type: number, subType: number): Promise<{removed: number}>` — Removes a protection rule (super-admin)
 
+**Passkeys (WebAuthn)** — the browser ceremonies (`startRegistration` /
+`startAuthentication` from `@simplewebauthn/browser`) are run by the UI;
+this package handles the HTTP side:
+
+- `getPasskeyRegistrationOptions(): Promise<I_PasskeyRegistrationOptions>` — Ceremony options for enrolling a passkey (auth required)
+- `createPasskey(name: string, attestation: I_WebAuthnAttestationResponse): Promise<I_PasskeySummary>` — Completes enrollment; returns the stored summary (auth required)
+- `listPasskeys(): Promise<I_PasskeySummary[]>` — Lists the signed-in user's passkeys without key material (auth required)
+- `renamePasskey(id: string, name: string): Promise<I_PasskeySummary>` — Renames an own passkey (auth required)
+- `removePasskey(id: string): Promise<void>` — Removes an own passkey (auth required)
+- `getPasskeyAuthenticationOptions(username?: string): Promise<I_PasskeyAuthenticationOptions | null>` — Ceremony options for sign-in; `null` on `404 NO_PASSKEYS` (no auth)
+- `verifyPasskey(assertion: I_WebAuthnAssertionResponse, username?: string): Promise<I_PasskeyVerification>` — Verifies the assertion, returns a short-lived `loginToken` (no auth)
+- `loginWithPasskey(assertion: I_WebAuthnAssertionResponse, username?: string): Promise<I_LoginResponse | null>` — Convenience: `verifyPasskey` + `loginWithPasskeyToken` (no auth)
+
 ## Types
 
 ### I_Role
@@ -603,6 +705,7 @@ Auto-registers or updates an OIDC client
     group: string;
     isAdmin: boolean;
     role?: I_AssignableRole;  // effective role = isAdmin ? 'superadmin' : (role ?? 'member')
+    passkeyCount?: number;    // only populated by GET /users/whoami
 }
 ```
 
@@ -946,6 +1049,103 @@ Extends `I_OidcConfig` with:
     type: number;
     subType: number;
     minRole: I_ProtectionRole;  // lowest role that may create, change or remove documents of this structure
+}
+```
+
+### I_PasskeySummary
+
+Client-safe passkey metadata (no key material). Mirrors the server.
+
+```typescript
+{
+    _id: string;
+    name: string;
+    createdAt: number;          // epoch ms
+    lastUsedAt?: number;        // epoch ms
+    transports?: string[];
+    deviceType?: 'singleDevice' | 'multiDevice';
+    backedUp?: boolean;
+    aaguid?: string;
+}
+```
+
+### I_PasskeyRegistrationOptions
+
+`PublicKeyCredentialCreationOptionsJSON` as returned by
+`POST /auth/passkey/register/options`. Pass as `optionsJSON` to
+`startRegistration({ optionsJSON })`.
+
+```typescript
+{
+    challenge: string;
+    rp: { id?: string; name: string };
+    user: { id: string; name: string; displayName: string };
+    pubKeyCredParams: { type: 'public-key'; alg: number }[];
+    timeout?: number;
+    [key: string]: unknown;     // excludeCredentials, authenticatorSelection, attestation, ...
+}
+```
+
+### I_PasskeyAuthenticationOptions
+
+`PublicKeyCredentialRequestOptionsJSON` as returned by
+`POST /auth/passkey/authn/options`. Pass as `optionsJSON` to
+`startAuthentication({ optionsJSON })`. A discoverable (usernameless)
+ceremony carries no `allowCredentials`.
+
+```typescript
+{
+    challenge: string;
+    rpId?: string;
+    [key: string]: unknown;     // allowCredentials, timeout, userVerification, ...
+}
+```
+
+### I_WebAuthnAttestationResponse
+
+Structural passthrough for the output of `startRegistration()`.
+
+```typescript
+{
+    id: string;
+    rawId?: string;
+    type?: string;
+    response: { clientDataJSON: string; attestationObject: string; transports?: string[] };
+}
+```
+
+### I_WebAuthnAssertionResponse
+
+Structural passthrough for the output of `startAuthentication()`.
+
+```typescript
+{
+    id: string;
+    rawId?: string;
+    type?: string;
+    response: {
+        clientDataJSON: string;
+        authenticatorData: string;
+        signature: string;
+        userHandle?: string;
+    };
+}
+```
+
+### I_PasskeyVerification
+
+Result of a verified passkey sign-in ceremony (pre-login exchange). The
+`loginToken` is short-lived (approx. 120 s), single-use and is redeemed by
+`loginWithPasskeyToken()` — or posted as `__passkey_login` to the OIDC
+interaction URL.
+
+```typescript
+{
+    ok: boolean;
+    loginToken: string;
+    accountId: string;
+    userName: string;
+    isAdmin: boolean;
 }
 ```
 

@@ -1,9 +1,32 @@
-import { jest, describe, it, expect, beforeAll, afterAll, beforeEach } from '@jest/globals';
+import { jest, describe, it, expect, beforeAll, afterAll, afterEach, beforeEach } from '@jest/globals';
 import docPouchClient from '../src/index.js';
 import type {
   I_DocumentEntry, I_DocumentQuery, I_UserEntry, I_DataStructure,
+  I_PasskeySummary, I_PasskeyVerification,
+  I_PasskeyRegistrationOptions, I_PasskeyAuthenticationOptions,
+  I_WebAuthnAttestationResponse, I_WebAuthnAssertionResponse,
 } from '../src/index.js';
-import { createMockServer, type MockServer } from './mock-server.js';
+// Type-only import: the @simplewebauthn/browser ceremony outputs and the
+// client's structural WebAuthn types must be mutually assignable (checked
+// in the passkey suites below at every call site, plus the explicit
+// assignability assertions further down).
+import type {
+  RegistrationResponseJSON, AuthenticationResponseJSON,
+  PublicKeyCredentialCreationOptionsJSON, PublicKeyCredentialRequestOptionsJSON,
+} from '@simplewebauthn/browser';
+import { createMockServer, encodeClientData, type MockServer } from './mock-server.js';
+
+// Type-level assignability contract between the client's loose WebAuthn
+// types and the real @simplewebauthn/browser shapes (compile-time only):
+// 1. startRegistration()/startAuthentication() outputs assign to the
+//    I_WebAuthnAttestationResponse / I_WebAuthnAssertionResponse passthroughs.
+// 2. I_PasskeyRegistrationOptions / I_PasskeyAuthenticationOptions assign to
+//    the optionsJSON parameters of startRegistration()/startAuthentication().
+const _typeCheck1: I_WebAuthnAttestationResponse = null as unknown as RegistrationResponseJSON;
+const _typeCheck2: I_WebAuthnAssertionResponse = null as unknown as AuthenticationResponseJSON;
+const _typeCheck3: PublicKeyCredentialCreationOptionsJSON = null as unknown as I_PasskeyRegistrationOptions;
+const _typeCheck4: PublicKeyCredentialRequestOptionsJSON = null as unknown as I_PasskeyAuthenticationOptions;
+void _typeCheck1; void _typeCheck2; void _typeCheck3; void _typeCheck4;
 
 const mockWindow = {
   location: { href: '', search: '', pathname: '' },
@@ -29,6 +52,45 @@ function waitForSocket(client: docPouchClient, timeout = 5000): Promise<void> {
 
 function delay(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// ─── WebAuthn structural helpers ────────────────────────────────
+
+// Structural stand-ins for the outputs of @simplewebauthn/browser's
+// startRegistration()/startAuthentication(). They are typed as the real
+// @simplewebauthn/browser shapes, so every call site that passes them into
+// client.createPasskey()/client.verifyPasskey() doubles as the type-level
+// check that those outputs assign to the client's
+// I_WebAuthnAttestationResponse / I_WebAuthnAssertionResponse passthrough
+// types. The mock server verifies structure (challenge binding, ownership,
+// duplicates), not the cryptographic signature.
+function makeRegistrationResponse(challenge: string, credentialId: string): RegistrationResponseJSON {
+  return {
+    id: credentialId,
+    rawId: credentialId,
+    type: 'public-key',
+    authenticatorAttachment: 'platform',
+    clientExtensionResults: {},
+    response: {
+      clientDataJSON: encodeClientData(challenge, 'webauthn.create'),
+      attestationObject: 'o2NmbXRmcGFja2VkZ2VuX2lkZGVmYXVsdA',
+    },
+  };
+}
+
+function makeAssertionResponse(challenge: string, credentialId: string): AuthenticationResponseJSON {
+  return {
+    id: credentialId,
+    rawId: credentialId,
+    type: 'public-key',
+    authenticatorAttachment: 'platform',
+    clientExtensionResults: {},
+    response: {
+      clientDataJSON: encodeClientData(challenge),
+      authenticatorData: 'SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAA',
+      signature: 'MEUCIQFakeSignatureForTheMockServer',
+    },
+  };
 }
 
 let mockServer: MockServer;
@@ -1034,5 +1096,285 @@ describe('error handling', () => {
     const client = new docPouchClient('http://localhost:1');
     client.setToken('some-token');
     await expect(client.listUsers()).rejects.toThrow();
+  });
+});
+
+// ─── Passkey (WebAuthn) Support ─────────────────────────────────
+
+describe('passkey enrollment', () => {
+  it('should fetch registration options with a challenge', async () => {
+    const client = new docPouchClient(mockServer.url);
+    await client.login(adminLogin);
+    const options = await client.getPasskeyRegistrationOptions();
+    expect(typeof options.challenge).toBe('string');
+    expect(options.rp?.id).toBe('localhost');
+    expect(options.user?.name).toBe('admin');
+    const rec = mockServer.requests[mockServer.requests.length - 1];
+    expect(rec.method).toBe('POST');
+    expect(rec.url).toBe('/auth/passkey/register/options');
+    expect(rec.authorization).toBe(`Bearer ${client.getToken()}`);
+    expect(rec.body).toEqual({});
+  });
+
+  it('should require authentication for registration options', async () => {
+    const client = new docPouchClient(mockServer.url);
+    await expect(client.getPasskeyRegistrationOptions()).rejects.toThrow('API error: 401');
+  });
+
+  it('should enroll a passkey and list it', async () => {
+    const client = new docPouchClient(mockServer.url);
+    await client.login(adminLogin);
+    const options = await client.getPasskeyRegistrationOptions();
+    const attestation = makeRegistrationResponse(options.challenge, 'cred-enroll-1');
+    const passkey = await client.createPasskey('Work Laptop', attestation);
+    expect(passkey._id).toBeDefined();
+    expect(passkey.name).toBe('Work Laptop');
+    expect(typeof passkey.createdAt).toBe('number');
+
+    const rec = mockServer.requests[mockServer.requests.length - 1];
+    expect(rec.method).toBe('POST');
+    expect(rec.url).toBe('/auth/passkey/register/verify');
+    expect(rec.body).toEqual({ name: 'Work Laptop', attResp: attestation });
+
+    const list: I_PasskeySummary[] = await client.listPasskeys();
+    expect(list.length).toBe(1);
+    expect(list[0].name).toBe('Work Laptop');
+    // No key material crosses the API boundary.
+    expect(list[0]).not.toHaveProperty('publicKey');
+    expect(list[0]).not.toHaveProperty('credentialID');
+  });
+
+  it('should reject a second enrollment of the same credential with 409', async () => {
+    const client = new docPouchClient(mockServer.url);
+    await client.login(userLogin);
+    const first = await client.getPasskeyRegistrationOptions();
+    await client.createPasskey('First', makeRegistrationResponse(first.challenge, 'cred-duplicate'));
+    const second = await client.getPasskeyRegistrationOptions();
+    await expect(client.createPasskey('Second', makeRegistrationResponse(second.challenge, 'cred-duplicate')))
+      .rejects.toThrow('API error: 409');
+  });
+
+  it('should reject enrollment without an active challenge with 400', async () => {
+    const client = new docPouchClient(mockServer.url);
+    await client.login(userLogin);
+    await client.getPasskeyRegistrationOptions();
+    await expect(client.createPasskey('Stale', makeRegistrationResponse('unknown-challenge', 'cred-stale')))
+      .rejects.toThrow('API error: 400');
+  });
+});
+
+describe('passkey management', () => {
+  it('should rename a passkey', async () => {
+    const client = new docPouchClient(mockServer.url);
+    await client.login(userLogin);
+    const options = await client.getPasskeyRegistrationOptions();
+    const created = await client.createPasskey('Before', makeRegistrationResponse(options.challenge, 'cred-rename'));
+    const renamed = await client.renamePasskey(created._id, 'After');
+    expect(renamed.name).toBe('After');
+    const rec = mockServer.requests[mockServer.requests.length - 1];
+    expect(rec.method).toBe('PATCH');
+    expect(rec.url).toBe(`/auth/passkey/${created._id}`);
+    expect(rec.body).toEqual({ name: 'After' });
+    expect((await client.listPasskeys())[0].name).toBe('After');
+  });
+
+  it('should reject renaming or removing a foreign passkey with 404', async () => {
+    const owner = new docPouchClient(mockServer.url);
+    await owner.login(userLogin);
+    const options = await owner.getPasskeyRegistrationOptions();
+    const created = await owner.createPasskey('Mine', makeRegistrationResponse(options.challenge, 'cred-foreign'));
+
+    const other = new docPouchClient(mockServer.url);
+    await other.login(adminLogin);
+    await expect(other.renamePasskey(created._id, 'Hijacked')).rejects.toThrow('API error: 404');
+    await expect(other.removePasskey(created._id)).rejects.toThrow('API error: 404');
+  });
+
+  it('should remove a passkey', async () => {
+    const client = new docPouchClient(mockServer.url);
+    await client.login(userLogin);
+    const options = await client.getPasskeyRegistrationOptions();
+    const created = await client.createPasskey('Doomed', makeRegistrationResponse(options.challenge, 'cred-doomed'));
+    await client.removePasskey(created._id);
+    const rec = mockServer.requests[mockServer.requests.length - 1];
+    expect(rec.method).toBe('DELETE');
+    expect(rec.url).toBe(`/auth/passkey/${created._id}`);
+    expect(await client.listPasskeys()).toEqual([]);
+  });
+
+  it('should expose passkeyCount on whoami', async () => {
+    const client = new docPouchClient(mockServer.url);
+    await client.login(userLogin);
+    expect((await client.getCurrentUser())?.passkeyCount).toBe(0);
+    const options = await client.getPasskeyRegistrationOptions();
+    await client.createPasskey('Counted', makeRegistrationResponse(options.challenge, 'cred-count'));
+    expect((await client.getCurrentUser())?.passkeyCount).toBe(1);
+  });
+});
+
+describe('passkey sign-in', () => {
+  it('should fetch discoverable authentication options without allowCredentials', async () => {
+    const client = new docPouchClient(mockServer.url);
+    const options = await client.getPasskeyAuthenticationOptions();
+    expect(typeof options!.challenge).toBe('string');
+    expect(options!.rpId).toBe('localhost');
+    expect(options).not.toHaveProperty('allowCredentials');
+    const rec = mockServer.requests[mockServer.requests.length - 1];
+    expect(rec.method).toBe('POST');
+    expect(rec.url).toBe('/auth/passkey/authn/options');
+    expect(rec.authorization).toBeUndefined();
+    expect(rec.body).toEqual({});
+  });
+
+  it('should fetch authentication options bound to a named account', async () => {
+    const client = new docPouchClient(mockServer.url);
+    await client.login(userLogin);
+    const enrollOptions = await client.getPasskeyRegistrationOptions();
+    await client.createPasskey('Phone', makeRegistrationResponse(enrollOptions.challenge, 'cred-bound'));
+
+    const options = await client.getPasskeyAuthenticationOptions('testuser');
+    expect(options!.rpId).toBe('localhost');
+    const allowCredentials = (options as { allowCredentials?: { id: string }[] }).allowCredentials;
+    expect(allowCredentials?.map(c => c.id)).toEqual(['cred-bound']);
+    const rec = mockServer.requests[mockServer.requests.length - 1];
+    expect(rec.body).toEqual({ username: 'testuser' });
+  });
+
+  it('should return null on 404 NO_PASSKEYS', async () => {
+    const client = new docPouchClient(mockServer.url);
+    // Unknown username ...
+    await expect(client.getPasskeyAuthenticationOptions('nobody-here')).resolves.toBeNull();
+    // ... and a known account without passkeys.
+    await expect(client.getPasskeyAuthenticationOptions('testuser')).resolves.toBeNull();
+  });
+
+  it('should verify an assertion and return a login token', async () => {
+    const client = new docPouchClient(mockServer.url);
+    await client.login(userLogin);
+    const enrollOptions = await client.getPasskeyRegistrationOptions();
+    await client.createPasskey('Phone', makeRegistrationResponse(enrollOptions.challenge, 'cred-verify'));
+
+    const authOptions = await client.getPasskeyAuthenticationOptions();
+    const assertion = makeAssertionResponse(authOptions!.challenge, 'cred-verify');
+    const verification: I_PasskeyVerification = await client.verifyPasskey(assertion);
+    expect(verification.ok).toBe(true);
+    expect(typeof verification.loginToken).toBe('string');
+    expect(verification.userName).toBe('testuser');
+    expect(verification.isAdmin).toBe(false);
+    const rec = mockServer.requests[mockServer.requests.length - 1];
+    expect(rec.method).toBe('POST');
+    expect(rec.url).toBe('/auth/passkey/authn/verify');
+    expect(rec.body).toEqual({ assertion });
+    expect(rec.authorization).toBeUndefined();
+  });
+
+  it('should pass the username through to verifyPasskey', async () => {
+    const client = new docPouchClient(mockServer.url);
+    await client.login(userLogin);
+    const enrollOptions = await client.getPasskeyRegistrationOptions();
+    await client.createPasskey('Phone', makeRegistrationResponse(enrollOptions.challenge, 'cred-named'));
+
+    const authOptions = await client.getPasskeyAuthenticationOptions('testuser');
+    const assertion = makeAssertionResponse(authOptions!.challenge, 'cred-named');
+    const verification = await client.verifyPasskey(assertion, 'testuser');
+    expect(verification.ok).toBe(true);
+    const rec = mockServer.requests[mockServer.requests.length - 1];
+    expect(rec.body).toEqual({ username: 'testuser', assertion });
+  });
+
+  it('should reject a mismatched username/credential pairing with 401', async () => {
+    const client = new docPouchClient(mockServer.url);
+    await client.login(userLogin);
+    const enrollOptions = await client.getPasskeyRegistrationOptions();
+    await client.createPasskey('Phone', makeRegistrationResponse(enrollOptions.challenge, 'cred-mismatch'));
+
+    // The admin needs an enrolled passkey too, otherwise the options fetch
+    // for 'admin' already answers 404 NO_PASSKEYS before any pairing check.
+    const admin = new docPouchClient(mockServer.url);
+    await admin.login(adminLogin);
+    const adminEnrollOptions = await admin.getPasskeyRegistrationOptions();
+    await admin.createPasskey('Admin Key', makeRegistrationResponse(adminEnrollOptions.challenge, 'cred-admin'));
+
+    // Options fetched for the admin account, assertion signed with the
+    // testuser credential: the pairing must be rejected.
+    const adminOptions = await client.getPasskeyAuthenticationOptions('admin');
+    const assertion = makeAssertionResponse(adminOptions!.challenge, 'cred-mismatch');
+    await expect(client.verifyPasskey(assertion, 'admin')).rejects.toThrow('API error: 401');
+  });
+
+  it('should reject a redeemed challenge with 400', async () => {
+    const client = new docPouchClient(mockServer.url);
+    await client.login(userLogin);
+    const enrollOptions = await client.getPasskeyRegistrationOptions();
+    await client.createPasskey('Phone', makeRegistrationResponse(enrollOptions.challenge, 'cred-replay'));
+
+    const authOptions = await client.getPasskeyAuthenticationOptions();
+    const assertion = makeAssertionResponse(authOptions!.challenge, 'cred-replay');
+    await client.verifyPasskey(assertion);
+    await expect(client.verifyPasskey(assertion)).rejects.toThrow('API error: 400');
+  });
+
+  it('should reject an unknown credential with 401', async () => {
+    const client = new docPouchClient(mockServer.url);
+    const authOptions = await client.getPasskeyAuthenticationOptions();
+    const assertion = makeAssertionResponse(authOptions!.challenge, 'cred-unknown');
+    await expect(client.verifyPasskey(assertion)).rejects.toThrow('API error: 401');
+  });
+
+  it('should exchange the login token for a JWT session via loginWithPasskeyToken', async () => {
+    const client = new docPouchClient(mockServer.url);
+    await client.login(userLogin);
+    const enrollOptions = await client.getPasskeyRegistrationOptions();
+    await client.createPasskey('Phone', makeRegistrationResponse(enrollOptions.challenge, 'cred-signin'));
+    const authOptions = await client.getPasskeyAuthenticationOptions();
+    const verification = await client.verifyPasskey(makeAssertionResponse(authOptions!.challenge, 'cred-signin'));
+
+    const loginResponse = await client.loginWithPasskeyToken(verification.loginToken);
+    expect(loginResponse).not.toBeNull();
+    expect(loginResponse!._id).toBe(verification.accountId);
+    expect(loginResponse!.userName).toBe('testuser');
+    expect(loginResponse!.isAdmin).toBe(false);
+    expect(typeof loginResponse!.token).toBe('string');
+    // The stored session behaves exactly like one after a password login.
+    expect(client.getToken()).toBe(loginResponse!.token);
+    expect((client as any).authMethod).toBe('jwt');
+    const rec = mockServer.requests[mockServer.requests.length - 1];
+    expect(rec.url).toBe('/users/login');
+    expect(rec.authorization).toBeUndefined();
+    expect(rec.body).toEqual({ passkeyLoginToken: verification.loginToken });
+    const whoami = await client.getCurrentUser();
+    expect(whoami?._id).toBe(verification.accountId);
+    // The follow-up whoami call carries the fresh JWT.
+    const whoamiRec = mockServer.requests[mockServer.requests.length - 1];
+    expect(whoamiRec.authorization).toBe(`Bearer ${loginResponse!.token}`);
+  });
+
+  it('should redeem the login token only once', async () => {
+    const client = new docPouchClient(mockServer.url);
+    await client.login(userLogin);
+    const enrollOptions = await client.getPasskeyRegistrationOptions();
+    await client.createPasskey('Phone', makeRegistrationResponse(enrollOptions.challenge, 'cred-single-use'));
+    const authOptions = await client.getPasskeyAuthenticationOptions();
+    const verification = await client.verifyPasskey(makeAssertionResponse(authOptions!.challenge, 'cred-single-use'));
+
+    await client.loginWithPasskeyToken(verification.loginToken);
+    await expect(client.loginWithPasskeyToken(verification.loginToken)).rejects.toThrow('API error: 401');
+  });
+
+  it('should reject a forged login token with 401', async () => {
+    const client = new docPouchClient(mockServer.url);
+    await expect(client.loginWithPasskeyToken('forged.passkey.token')).rejects.toThrow('API error: 401');
+  });
+
+  it('should sign in with the one-call loginWithPasskey convenience', async () => {
+    const client = new docPouchClient(mockServer.url);
+    await client.login(userLogin);
+    const enrollOptions = await client.getPasskeyRegistrationOptions();
+    await client.createPasskey('Phone', makeRegistrationResponse(enrollOptions.challenge, 'cred-one-call'));
+    const authOptions = await client.getPasskeyAuthenticationOptions();
+
+    const loginResponse = await client.loginWithPasskey(makeAssertionResponse(authOptions!.challenge, 'cred-one-call'));
+    expect(loginResponse?.userName).toBe('testuser');
+    expect((await client.getCurrentUser())?._id).toBe(loginResponse!._id);
   });
 });

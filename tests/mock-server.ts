@@ -81,6 +81,21 @@ export interface MockProtectedStructure {
   minRole: I_ProtectionRole;
 }
 
+/** Enrolled passkey of a user, including the credential id for duplicate checks. */
+export interface MockPasskey {
+  _id: string;
+  userId: string;
+  name: string;
+  createdAt: number;
+  lastUsedAt?: number;
+  transports?: string[];
+  deviceType?: 'singleDevice' | 'multiDevice';
+  backedUp?: boolean;
+  aaguid?: string;
+  /** WebAuthn credential id as sent by the authenticator (`attResp.id`). */
+  credentialId: string;
+}
+
 export interface MockServer {
   server: HttpServer;
   io: SocketIOServer;
@@ -92,6 +107,7 @@ export interface MockServer {
   types: Map<string, MockType>;
   anonymousStructures: Map<string, MockAnonymousStructure>;
   protectedStructures: Map<string, MockProtectedStructure>;
+  passkeys: Map<string, MockPasskey>;
   sessions: Map<string, MockSession>;
   oidcClients: Map<string, any>;
   registrationToken: string;
@@ -104,6 +120,16 @@ function generateId(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(12)))
     .map(b => b.toString(36).padStart(2, '0'))
     .join('');
+}
+
+/**
+ * Encodes a WebAuthn `clientDataJSON` payload as base64url, exactly how a
+ * real authenticator would deliver it (the mock server decodes it again to
+ * bind assertions to outstanding challenges). Exported for the tests that
+ * build structural attestation/assertion responses.
+ */
+export function encodeClientData(challenge: string, type: 'webauthn.create' | 'webauthn.get' = 'webauthn.get'): string {
+  return Buffer.from(JSON.stringify({ type, challenge, origin: 'http://localhost' })).toString('base64url');
 }
 
 export function createMockServer(): Promise<MockServer> {
@@ -119,8 +145,15 @@ export function createMockServer(): Promise<MockServer> {
   const types = new Map<string, MockType>();
   const anonymousStructures = new Map<string, MockAnonymousStructure>();
   const protectedStructures = new Map<string, MockProtectedStructure>();
+  const passkeys = new Map<string, MockPasskey>();
   const sessions = new Map<string, MockSession>();
   const requests: RecordedRequest[] = [];
+
+  // Outstanding WebAuthn challenges (single-use) and pending passkey
+  // login tokens. The real server binds challenges to an HttpOnly cookie;
+  // the mock keeps them in a plain map keyed by the challenge string.
+  const pendingChallenges = new Map<string, { username?: string }>();
+  const pendingLoginTokens = new Map<string, { userId: string; expiresAt: number }>();
 
   function seedData() {
     const adminId = generateId();
@@ -167,6 +200,9 @@ export function createMockServer(): Promise<MockServer> {
     types.clear();
     anonymousStructures.clear();
     protectedStructures.clear();
+    passkeys.clear();
+    pendingChallenges.clear();
+    pendingLoginTokens.clear();
     sessions.clear();
     requests.length = 0;
     seedData();
@@ -288,6 +324,33 @@ export function createMockServer(): Promise<MockServer> {
 
   // Auth endpoints
   app.post('/users/login', (req: any, res: any) => {
+    // Passkey login token exchange: identical response shape to a password
+    // login. The token is single-use (a tampered or redeemed token 401s).
+    const { passkeyLoginToken } = req.body ?? {};
+    if (passkeyLoginToken !== undefined) {
+      const pending = pendingLoginTokens.get(passkeyLoginToken);
+      if (!pending || pending.expiresAt < Date.now()) {
+        return res.status(401).json({ error: 'Invalid passkey login token' });
+      }
+      pendingLoginTokens.delete(passkeyLoginToken);
+      const user = users.get(pending.userId);
+      if (!user) {
+        return res.status(401).json({ error: 'Invalid passkey login token' });
+      }
+      const token = generateId() + generateId();
+      sessions.set(token, {
+        userId: user._id,
+        isAdmin: user.isAdmin,
+        role: user.role,
+        userName: user.name,
+      });
+      return res.json({
+        _id: user._id,
+        token,
+        isAdmin: user.isAdmin,
+        userName: user.name,
+      });
+    }
     const { name, password } = req.body;
     const user = Array.from(users.values()).find(u => u.name === name);
     if (!user) {
@@ -325,6 +388,7 @@ export function createMockServer(): Promise<MockServer> {
       group: user.group,
       isAdmin: user.isAdmin,
       role: req.session.isAdmin ? 'superadmin' : (user.role ?? 'member'),
+      passkeyCount: userPasskeys(user._id).length,
     });
   });
 
@@ -597,6 +661,178 @@ export function createMockServer(): Promise<MockServer> {
     res.json({ removed });
   });
 
+  // Passkey (WebAuthn) endpoints. The ceremonies are not cryptographically
+  // verified here (that is the server's job with @simplewebauthn/server);
+  // the mock mirrors the documented wire contract and status codes so the
+  // client's request/response mapping can be exercised: structural request
+  // validation, single-use challenges, ownership checks and duplicate
+  // credential detection.
+
+  function passkeySummary(entry: MockPasskey) {
+    return {
+      _id: entry._id,
+      name: entry.name,
+      createdAt: entry.createdAt,
+      lastUsedAt: entry.lastUsedAt,
+      transports: entry.transports,
+      deviceType: entry.deviceType,
+      backedUp: entry.backedUp,
+      aaguid: entry.aaguid,
+    };
+  }
+
+  function userPasskeys(userId: string): MockPasskey[] {
+    return Array.from(passkeys.values()).filter(p => p.userId === userId);
+  }
+
+  /** Extracts the challenge from a base64url-encoded clientDataJSON. */
+  function challengeOf(clientDataJSON: any): string | null {
+    if (typeof clientDataJSON !== 'string' || !clientDataJSON) return null;
+    try {
+      return JSON.parse(Buffer.from(clientDataJSON, 'base64url').toString('utf8')).challenge ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Validates a single-use challenge; answers 400 and returns null when it fails. */
+  function consumeChallenge(res: any, clientDataJSON: any): { challenge: string; username?: string } | null {
+    const challenge = challengeOf(clientDataJSON);
+    const pending = challenge !== null ? pendingChallenges.get(challenge) : undefined;
+    if (challenge === null || !pending) {
+      res.status(400).json({ error: 'No active passkey challenge for this session (stale or already redeemed)' });
+      return null;
+    }
+    pendingChallenges.delete(challenge); // challenges can only be redeemed once
+    return { challenge, username: pending.username };
+  }
+
+  app.post('/auth/passkey/register/options', authMiddleware, (req: any, res: any) => {
+    const user = users.get(req.session.userId);
+    if (!user) return res.status(401).json({ error: 'Invalid token' });
+    const challenge = generateId() + generateId();
+    pendingChallenges.set(challenge, {});
+    res.json({
+      challenge,
+      rp: { id: 'localhost', name: 'DocPouch' },
+      user: { id: Buffer.from(user._id).toString('base64url'), name: user.name, displayName: user.name },
+      pubKeyCredParams: [
+        { type: 'public-key', alg: -7 },
+        { type: 'public-key', alg: -8 },
+      ],
+      timeout: 60000,
+      attestation: 'none',
+    });
+  });
+
+  app.post('/auth/passkey/register/verify', authMiddleware, (req: any, res: any) => {
+    const { name, attResp } = req.body ?? {};
+    if (typeof name !== 'string' || !name || !attResp || typeof attResp !== 'object') {
+      return res.status(400).json({ error: 'name and attResp are required' });
+    }
+    const session = consumeChallenge(res, attResp.response?.clientDataJSON);
+    if (!session) return;
+    const credentialId = attResp.id;
+    if (typeof credentialId !== 'string' || !credentialId) {
+      return res.status(400).json({ error: 'attResp.id is required' });
+    }
+    const duplicate = Array.from(passkeys.values()).find(p => p.credentialId === credentialId);
+    if (duplicate) {
+      return res.status(409).json({ error: 'Passkey already registered' });
+    }
+    const entry: MockPasskey = {
+      _id: generateId(),
+      userId: req.session.userId,
+      name,
+      createdAt: Date.now(),
+      transports: Array.isArray(attResp.response?.transports) ? attResp.response.transports : undefined,
+      deviceType: 'singleDevice',
+      backedUp: false,
+      credentialId,
+    };
+    passkeys.set(entry._id, entry);
+    res.json({ ok: true, passkey: passkeySummary(entry) });
+  });
+
+  app.get('/auth/passkey/list', authMiddleware, (req: any, res: any) => {
+    // No key material crosses the API boundary.
+    res.json(userPasskeys(req.session.userId).map(passkeySummary));
+  });
+
+  app.patch('/auth/passkey/:id', authMiddleware, (req: any, res: any) => {
+    const { name } = req.body ?? {};
+    if (typeof name !== 'string' || !name) {
+      return res.status(400).json({ error: 'name is required' });
+    }
+    const entry = passkeys.get(req.params.id);
+    if (!entry || entry.userId !== req.session.userId) {
+      return res.status(404).json({ error: 'Passkey not found' });
+    }
+    entry.name = name;
+    res.json({ ok: true, passkey: passkeySummary(entry) });
+  });
+
+  app.delete('/auth/passkey/:id', authMiddleware, (req: any, res: any) => {
+    const entry = passkeys.get(req.params.id);
+    if (!entry || entry.userId !== req.session.userId) {
+      return res.status(404).json({ error: 'Passkey not found' });
+    }
+    passkeys.delete(entry._id);
+    res.json({ ok: true });
+  });
+
+  app.post('/auth/passkey/authn/options', (req: any, res: any) => {
+    const { username } = req.body ?? {};
+    let allowCredentials: { id: string; transports?: string[] }[] | undefined;
+    if (username !== undefined) {
+      const user = Array.from(users.values()).find(u => u.name === username);
+      const entries = user ? userPasskeys(user._id) : [];
+      // Unknown username or an account without passkeys: the documented
+      // NO_PASSKEYS answer.
+      if (!user || entries.length === 0) {
+        return res.status(404).json({ error: 'NO_PASSKEYS' });
+      }
+      allowCredentials = entries.map(p => ({ id: p.credentialId, transports: p.transports }));
+    }
+    const challenge = generateId() + generateId();
+    pendingChallenges.set(challenge, { username });
+    res.json(allowCredentials
+      ? { challenge, rpId: 'localhost', allowCredentials }
+      : { challenge, rpId: 'localhost' });
+  });
+
+  app.post('/auth/passkey/authn/verify', (req: any, res: any) => {
+    const { username, assertion } = req.body ?? {};
+    if (!assertion || typeof assertion !== 'object') {
+      return res.status(400).json({ error: 'assertion is required' });
+    }
+    const session = consumeChallenge(res, assertion.response?.clientDataJSON);
+    if (!session) return;
+    // The credential must be enrolled and, when the ceremony was bound to
+    // a named account, belong to that account's owner.
+    const passkey = Array.from(passkeys.values()).find(p => p.credentialId === assertion.id);
+    if (!passkey) {
+      return res.status(401).json({ error: 'Passkey sign-in failed' });
+    }
+    if (username !== undefined) {
+      const namedUser = Array.from(users.values()).find(u => u.name === username);
+      if (!namedUser || passkey.userId !== namedUser._id) {
+        return res.status(401).json({ error: 'Passkey sign-in failed' });
+      }
+    }
+    const user = Array.from(users.values()).find(u => u._id === passkey.userId)!;
+    passkey.lastUsedAt = Date.now();
+    const loginToken = generateId() + generateId();
+    pendingLoginTokens.set(loginToken, { userId: user._id, expiresAt: Date.now() + 120000 });
+    res.json({
+      ok: true,
+      loginToken,
+      accountId: user._id,
+      userName: user.name,
+      isAdmin: user.isAdmin,
+    });
+  });
+
   // Type endpoints
   app.post('/types/write', authMiddleware, adminMiddleware, (req: any, res: any) => {
     let docType: MockType;
@@ -798,6 +1034,7 @@ export function createMockServer(): Promise<MockServer> {
         types,
         anonymousStructures,
         protectedStructures,
+        passkeys,
         sessions,
         oidcClients,
         registrationToken,

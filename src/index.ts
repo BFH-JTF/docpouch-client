@@ -198,6 +198,46 @@ export default class docPouchClient {
     }
 
     /**
+     * Redeems a short-lived passkey login token for a JWT session.
+     *
+     * The token is issued by {@link verifyPasskey} (single-use, valid for
+     * roughly 120 seconds) and is exchanged exactly like a password
+     * login: the returned JWT is stored as the client's auth token, the
+     * auth method switches to 'jwt' and the websocket is reconnected
+     * when real-time sync is enabled.
+     *
+     * Endpoint: POST /users/login with `{ passkeyLoginToken }` (instead
+     * of name/password). No prior authentication is required.
+     *
+     * @param {string} passkeyLoginToken - The `loginToken` from a
+     *   verified passkey sign-in ceremony (see {@link verifyPasskey}).
+     * @returns {Promise<I_LoginResponse | null>} Login payload when successful, otherwise null.
+     * @throws {Error} "API error: 401" when the token is unknown, tampered
+     *   with, expired or already redeemed.
+     */
+    async loginWithPasskeyToken(passkeyLoginToken: string): Promise<I_LoginResponse | null> {
+        const response = await this.request<I_LoginResponse>('/users/login', 'POST', { passkeyLoginToken }, false);
+        if (response.token) {
+            this.authToken = response.token;
+            this.authMethod = 'jwt';
+
+            // Reconnect websocket with new token if realtime sync is enabled
+            if (this.realTimeSync) {
+                this.initWebSocket();
+            }
+
+            return {
+                _id: response._id,
+                token: response.token,
+                isAdmin: response.isAdmin,
+                userName: response.userName,
+                expiresIn: response.expiresIn
+            };
+        }
+        return null;
+    }
+
+    /**
      * Retrieves all users visible to the authenticated user.
      *
      * @returns {Promise<I_UserEntry[]>} A list of user entries.
@@ -414,6 +454,215 @@ export default class docPouchClient {
      */
     async removeProtectedStructure(type: number, subType: number): Promise<{ removed: number }> {
         return await this.request<{ removed: number }>('/structures/protected/remove', 'DELETE', { type, subType });
+    }
+
+    // Passkey (WebAuthn) Endpoints
+    // The WebAuthn browser ceremonies themselves (navigator.credentials
+    // create/get, wrapped by @simplewebauthn/browser's startRegistration/
+    // startAuthentication) are run by the UI layer. This package is HTTP-only
+    // and isomorphic: it fetches the ceremony options, passes the ceremony
+    // results through to the server and manages enrolled passkeys.
+    /**
+     * Fetches the WebAuthn ceremony options for registering a new passkey
+     * for the signed-in user.
+     *
+     * Endpoint: POST /auth/passkey/register/options. Requires an
+     * authenticated user; the request body is ignored by the server.
+     *
+     * The returned object is a plain JSON
+     * `PublicKeyCredentialCreationOptionsJSON`. Pass it as `optionsJSON`
+     * to @simplewebauthn/browser's `startRegistration({ optionsJSON })`
+     * and hand the resulting attestation to {@link createPasskey}.
+     *
+     * @returns {Promise<I_PasskeyRegistrationOptions>} The ceremony
+     *   options (guaranteed to contain a `challenge` string).
+     * @throws {Error} "API error: 401" when not authenticated.
+     * @throws {Error} "API error: 503" when passkey support is disabled
+     *   on the server (versions without passkey support answer 404).
+     */
+    async getPasskeyRegistrationOptions(): Promise<I_PasskeyRegistrationOptions> {
+        return await this.request<I_PasskeyRegistrationOptions>('/auth/passkey/register/options', 'POST', {});
+    }
+
+    /**
+     * Completes passkey enrollment by verifying the attestation response
+     * produced by @simplewebauthn/browser's `startRegistration()`.
+     *
+     * Endpoint: POST /auth/passkey/register/verify. Requires an
+     * authenticated user. Pairs with
+     * {@link getPasskeyRegistrationOptions}: options → `startRegistration()`
+     * → this method.
+     *
+     * @param {string} name - Human-readable display name for the passkey
+     *   (e.g. "Work Laptop").
+     * @param {I_WebAuthnAttestationResponse} attestation - The output of
+     *   `startRegistration()`, passed through unchanged.
+     * @returns {Promise<I_PasskeySummary>} The stored passkey summary.
+     * @throws {Error} "API error: 409" when the credential is already
+     *   registered.
+     * @throws {Error} "API error: 400/401" when verification fails (e.g.
+     *   stale or redeemed challenge, malformed attestation).
+     * @throws {Error} "API error: 503" when passkey support is disabled
+     *   on the server.
+     */
+    async createPasskey(name: string, attestation: I_WebAuthnAttestationResponse): Promise<I_PasskeySummary> {
+        const response = await this.request<{ ok: boolean; passkey: I_PasskeySummary }>(
+            '/auth/passkey/register/verify', 'POST', { name, attResp: attestation });
+        return response.passkey;
+    }
+
+    /**
+     * Lists the signed-in user's passkeys as client-safe summaries.
+     *
+     * Endpoint: GET /auth/passkey/list. Requires an authenticated user.
+     * The server never sends key material (`publicKey`, `credentialID`),
+     * only the metadata of {@link I_PasskeySummary}.
+     *
+     * @returns {Promise<I_PasskeySummary[]>} All passkeys of the current user.
+     * @throws {Error} "API error: 401" when not authenticated.
+     * @throws {Error} "API error: 503" when passkey support is disabled
+     *   on the server.
+     */
+    async listPasskeys(): Promise<I_PasskeySummary[]> {
+        return await this.request<I_PasskeySummary[]>('/auth/passkey/list', 'GET');
+    }
+
+    /**
+     * Renames one of the signed-in user's passkeys.
+     *
+     * Endpoint: PATCH /auth/passkey/:id. Requires an authenticated user;
+     * only the owner of a passkey may rename it.
+     *
+     * @param {string} id - The `_id` of the passkey (see {@link listPasskeys}).
+     * @param {string} name - The new display name.
+     * @returns {Promise<I_PasskeySummary>} The updated passkey summary.
+     * @throws {Error} "API error: 404" when the passkey does not exist or
+     *   belongs to another user.
+     * @throws {Error} "API error: 401" when not authenticated.
+     * @throws {Error} "API error: 400" when the name is missing or invalid.
+     * @throws {Error} "API error: 503" when passkey support is disabled
+     *   on the server.
+     */
+    async renamePasskey(id: string, name: string): Promise<I_PasskeySummary> {
+        const response = await this.request<{ ok: boolean; passkey: I_PasskeySummary }>(
+            `/auth/passkey/${id}`, 'PATCH', { name });
+        return response.passkey;
+    }
+
+    /**
+     * Removes one of the signed-in user's passkeys.
+     *
+     * Endpoint: DELETE /auth/passkey/:id. Requires an authenticated user;
+     * only the owner of a passkey may remove it.
+     *
+     * @param {string} id - The `_id` of the passkey (see {@link listPasskeys}).
+     * @returns {Promise<void>} Resolves on success (the server answers
+     *   `{ ok: true }`).
+     * @throws {Error} "API error: 404" when the passkey does not exist or
+     *   belongs to another user.
+     * @throws {Error} "API error: 401" when not authenticated.
+     * @throws {Error} "API error: 503" when passkey support is disabled
+     *   on the server.
+     */
+    async removePasskey(id: string): Promise<void> {
+        await this.request<void>(`/auth/passkey/${id}`, 'DELETE');
+    }
+
+    /**
+     * Fetches the WebAuthn ceremony options for signing in with a passkey.
+     *
+     * Endpoint: POST /auth/passkey/authn/options. No authentication is
+     * required.
+     *
+     * Without a username the options describe a discoverable ceremony
+     * (no `allowCredentials`), letting the user pick any passkey for
+     * this origin. With a username the ceremony is bound to that
+     * account (`allowCredentials` lists its credentials).
+     *
+     * A `null` return is the documented "no passkeys" answer
+     * (HTTP 404 with error code `NO_PASSKEYS`) and should make the UI
+     * fall back to password sign-in.
+     *
+     * @param {string} [username] - Optional account name to bind the
+     *   ceremony to.
+     * @returns {Promise<I_PasskeyAuthenticationOptions | null>} The
+     *   ceremony options (guaranteed to contain a `challenge` string),
+     *   or `null` when the named account has no passkeys enrolled (or
+     *   the username is unknown).
+     * @throws {Error} "API error: 503" when passkey support is disabled
+     *   on the server (versions without passkey support answer 404).
+     */
+    async getPasskeyAuthenticationOptions(username?: string): Promise<I_PasskeyAuthenticationOptions | null> {
+        try {
+            return await this.request<I_PasskeyAuthenticationOptions>(
+                '/auth/passkey/authn/options', 'POST', username ? { username } : {}, false);
+        } catch (error) {
+            // 404 NO_PASSKEYS is the only documented 404 of this endpoint
+            // and means "no passkeys for this account": surface it as null
+            // so callers can fall back to password sign-in. The numeric
+            // status is attached to the error by request().
+            if ((error as Error & { status?: number })?.status === 404) return null;
+            throw error;
+        }
+    }
+
+    /**
+     * Verifies a passkey sign-in assertion and returns a short-lived,
+     * single-purpose login token.
+     *
+     * Endpoint: POST /auth/passkey/authn/verify. No authentication is
+     * required. The assertion is the output of @simplewebauthn/browser's
+     * `startAuthentication()`, passed through unchanged.
+     *
+     * When the ceremony options were fetched with a username, the same
+     * username MUST be passed here — the server rejects a mismatched
+     * username/credential pairing with 401.
+     *
+     * The returned `loginToken` is valid for roughly 120 seconds and can
+     * be redeemed exactly once: for a JWT session via
+     * {@link loginWithPasskeyToken}, or — in the OIDC flow — posted as
+     * `__passkey_login` to the OIDC interaction URL.
+     *
+     * @param {I_WebAuthnAssertionResponse} assertion - The output of
+     *   `startAuthentication()`.
+     * @param {string} [username] - The account name the ceremony was
+     *   fetched for (see {@link getPasskeyAuthenticationOptions}).
+     * @returns {Promise<I_PasskeyVerification>} The verification result
+     *   containing the `loginToken` to exchange.
+     * @throws {Error} "API error: 400" when there is no active challenge
+     *   or it was already redeemed.
+     * @throws {Error} "API error: 401" when the ceremony fails or the
+     *   credentials do not belong to the named account.
+     * @throws {Error} "API error: 503" when passkey support is disabled
+     *   on the server.
+     */
+    async verifyPasskey(assertion: I_WebAuthnAssertionResponse, username?: string): Promise<I_PasskeyVerification> {
+        return await this.request<I_PasskeyVerification>(
+            '/auth/passkey/authn/verify', 'POST', username ? { username, assertion } : { assertion }, false);
+    }
+
+    /**
+     * One-call passkey sign-in: verifies the assertion and immediately
+     * exchanges the returned login token for a JWT session.
+     *
+     * Combines {@link verifyPasskey} and {@link loginWithPasskeyToken}.
+     * The WebAuthn ceremony itself is not part of this package
+     * (isomorphic HTTP-only client): run
+     * `startAuthentication({ optionsJSON })` from @simplewebauthn/browser
+     * with the options from {@link getPasskeyAuthenticationOptions} and
+     * pass its result here.
+     *
+     * @param {I_WebAuthnAssertionResponse} assertion - The output of
+     *   `startAuthentication()`.
+     * @param {string} [username] - The account name the ceremony was
+     *   fetched for (see {@link getPasskeyAuthenticationOptions}).
+     * @returns {Promise<I_LoginResponse | null>} Login payload when successful, otherwise null.
+     * @throws {Error} Any status documented for {@link verifyPasskey}
+     *   (400/401/503) and {@link loginWithPasskeyToken} (401).
+     */
+    async loginWithPasskey(assertion: I_WebAuthnAssertionResponse, username?: string): Promise<I_LoginResponse | null> {
+        const verification = await this.verifyPasskey(assertion, username);
+        return await this.loginWithPasskeyToken(verification.loginToken);
     }
 
     /**
@@ -1208,7 +1457,13 @@ export default class docPouchClient {
             if (response.status === 401) {
                 this.authToken = null;
             }
-            throw new Error(`API error: ${response.status} ${response.statusText}`);
+            // The numeric status is attached to the error so callers can
+            // branch on documented status codes (e.g. the 404 NO_PASSKEYS
+            // answer of POST /auth/passkey/authn/options) without parsing
+            // the message. The message itself stays unchanged.
+            const error: Error & { status?: number } = new Error(`API error: ${response.status} ${response.statusText}`);
+            error.status = response.status;
+            throw error;
         }
 
         if (response.status === 204) return undefined as T;
@@ -1696,6 +1951,8 @@ export type I_ProtectionRole = 'manager' | 'admin' | 'superadmin'; // minRole fo
 export interface I_UserEntry extends I_UserCreation {
     _id: string;
     role?: I_AssignableRole; // effective role = isAdmin ? 'superadmin' : (role ?? 'member')
+    /** Number of passkeys enrolled by this user. Only populated by `GET /users/whoami`. */
+    passkeyCount?: number;
 }
 
 export interface I_UserLogin {
@@ -1924,6 +2181,104 @@ export interface I_ProtectedStructureEntry {
     subType: number;
     /** Lowest role that may create, change or remove documents of this structure. */
     minRole: I_ProtectionRole;
+}
+
+// Passkey (WebAuthn) related types
+// Loose, structural WebAuthn types without a dependency on @simplewebauthn/*:
+// the UI passes the objects returned by @simplewebauthn/browser straight
+// through, so a subset of fields is enough for callers to typecheck. The
+// two response passthrough types deliberately declare NO index signature:
+// an index signature on the target would make the (interface-typed) outputs
+// of startRegistration()/startAuthentication() unassignable. The option
+// types keep an index signature and mirror the required fields of the
+// real PublicKeyCredential*OptionsJSON, so they stay directly usable as
+// `optionsJSON` for those methods.
+
+/** Client-safe passkey metadata (no key material). Mirrors the server. */
+export interface I_PasskeySummary {
+    _id: string;
+    name: string;
+    /** Epoch milliseconds. */
+    createdAt: number;
+    /** Epoch milliseconds. */
+    lastUsedAt?: number;
+    transports?: string[];
+    deviceType?: 'singleDevice' | 'multiDevice';
+    backedUp?: boolean;
+    aaguid?: string;
+}
+
+/**
+ * `PublicKeyCredentialCreationOptionsJSON` as returned by
+ * `POST /auth/passkey/register/options`. Pass the object as `optionsJSON`
+ * to @simplewebauthn/browser's `startRegistration({ optionsJSON })`.
+ * Fields beyond the four structural ones (timeout, excludeCredentials,
+ * authenticatorSelection, attestation, extensions, ...) stay reachable
+ * through the index signature.
+ */
+export interface I_PasskeyRegistrationOptions {
+    challenge: string;
+    rp: { id?: string; name: string };
+    user: { id: string; name: string; displayName: string };
+    pubKeyCredParams: { type: 'public-key'; alg: number }[];
+    timeout?: number;
+    [key: string]: unknown;
+}
+
+/**
+ * `PublicKeyCredentialRequestOptionsJSON` as returned by
+ * `POST /auth/passkey/authn/options`. Pass as `optionsJSON` to
+ * @simplewebauthn/browser's `startAuthentication({ optionsJSON })`.
+ * A discoverable (usernameless) ceremony carries no `allowCredentials`;
+ * the field is reachable through the index signature when present.
+ */
+export interface I_PasskeyAuthenticationOptions {
+    challenge: string;
+    rpId?: string;
+    [key: string]: unknown;
+}
+
+/**
+ * Structural passthrough for the output of @simplewebauthn/browser's
+ * `startRegistration()` (a `RegistrationResponseJSON`). Pass it to
+ * {@link docPouchClient.createPasskey} unchanged.
+ */
+export interface I_WebAuthnAttestationResponse {
+    id: string;
+    rawId?: string;
+    type?: string;
+    response: { clientDataJSON: string; attestationObject: string; transports?: string[] };
+}
+
+/**
+ * Structural passthrough for the output of @simplewebauthn/browser's
+ * `startAuthentication()` (an `AuthenticationResponseJSON`). Pass it to
+ * {@link docPouchClient.verifyPasskey} unchanged.
+ */
+export interface I_WebAuthnAssertionResponse {
+    id: string;
+    rawId?: string;
+    type?: string;
+    response: {
+        clientDataJSON: string;
+        authenticatorData: string;
+        signature: string;
+        userHandle?: string;
+    };
+}
+
+/**
+ * Result of a verified passkey sign-in ceremony (pre-login exchange).
+ * The `loginToken` is short-lived (approx. 120 s), single-use and is
+ * redeemed by {@link docPouchClient.loginWithPasskeyToken} or posted as
+ * `__passkey_login` to the OIDC interaction URL.
+ */
+export interface I_PasskeyVerification {
+    ok: boolean;
+    loginToken: string;
+    accountId: string;
+    userName: string;
+    isAdmin: boolean;
 }
 
 // WebSocket-related types

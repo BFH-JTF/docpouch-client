@@ -26,6 +26,7 @@
     "url": "git+https://github.com/BFH-JTF/docpouch-client.git"
   },
   "devDependencies": {
+    "@simplewebauthn/browser": "^14.2.0",
     "@types/express": "^5.0.6",
     "@types/jest": "^30.0.0",
     "@types/node": "^26.2.0",
